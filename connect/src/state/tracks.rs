@@ -413,6 +413,23 @@ impl<'ct> ConnectState {
         self.current_track(|t| t.as_ref().and_then(Metadata::narration))
     }
 
+    /// The lines DJ speaks around the current track when "Let DJ pick" brought
+    /// the listener to it: the `jump` line takes the place of its introduction.
+    pub fn current_jump_narration(&self) -> Option<HashMap<String, String>> {
+        let mut narration = self.current_narration()?;
+        narration.retain(|key, _| !key.starts_with("narration.intro."));
+        (!narration.is_empty()).then_some(narration)
+    }
+
+    /// The first upcoming track that opens one of DJ's sets, where "Let DJ pick"
+    /// takes the listener.
+    pub fn next_dj_jump_target(&self) -> Option<String> {
+        self.next_tracks()
+            .iter()
+            .find(|track| track.is_dj_jump_target())
+            .map(|track| track.uri.clone())
+    }
+
     /// The first `count` tracks and episodes that would play after the current
     /// one, skipping delimiters and tracks known to be unavailable. Empty while
     /// the current track repeats.

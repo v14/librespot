@@ -636,7 +636,8 @@ mod dj_tests {
         ConnectState::new(Default::default(), &session)
     }
 
-    /// One DJ segment: `n` tracks from `start`, the first introduced by the DJ.
+    /// One DJ segment: `n` tracks from `start`, the first introduced by the DJ,
+    /// who has another line for it when "Let DJ pick" lands there.
     fn segment(start: usize, n: usize, next: &str) -> ContextPage {
         ContextPage {
             tracks: (start..start + n)
@@ -650,6 +651,12 @@ mod dj_tests {
                                 "<speak>Up next</speak>".into(),
                             ),
                             ("narration.intro.voice".into(), "VOICE1".into()),
+                            (
+                                "narration.jump.ssml".into(),
+                                "<speak>OK, let's move on</speak>".into(),
+                            ),
+                            ("narration.jump.voice".into(), "VOICE1".into()),
+                            ("dj.jump_target".into(), "true".into()),
                         ])
                     } else {
                         HashMap::new()
@@ -707,5 +714,42 @@ mod dj_tests {
         assert!(narration.keys().all(|key| key.starts_with("narration.")));
         // The next track has nothing to say.
         assert_eq!(state.preview_next_track().unwrap().1, None);
+    }
+
+    #[tokio::test]
+    async fn let_dj_pick_opens_the_next_set_with_its_jump_line() {
+        let mut state = state();
+        let first = Context {
+            uri: Some(DJ.into()),
+            pages: vec![segment(0, 3, "hm://lexicon/session/1")],
+            ..Default::default()
+        };
+        state.update_context(first, ContextType::Default).unwrap();
+        state.set_current_track(0).unwrap();
+        state.reset_playback_to_position(Some(0)).unwrap();
+
+        // The playing set opened it; nothing else is lined up yet.
+        assert_eq!(state.next_dj_jump_target(), None);
+
+        state
+            .fill_context_from_page(segment(3, 3, "hm://lexicon/session/2"))
+            .unwrap();
+        state.fill_up_next_tracks().unwrap();
+        let target = state.next_dj_jump_target().unwrap();
+        assert_eq!(target, format!("spotify:track:{:022}", 3));
+
+        while state.current_track(|t| t.uri != target) {
+            state.next_track().unwrap().unwrap();
+        }
+        let jump = state.current_jump_narration().unwrap();
+        assert_eq!(jump["narration.jump.voice"], "VOICE1");
+        assert!(jump.keys().all(|key| !key.starts_with("narration.intro.")));
+        // Arriving in order, the set keeps its usual introduction.
+        assert!(
+            state
+                .current_narration()
+                .unwrap()
+                .contains_key("narration.intro.ssml")
+        );
     }
 }

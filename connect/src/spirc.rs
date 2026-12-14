@@ -211,6 +211,11 @@ struct SpircTask {
 
     emit_set_queue_events: bool,
 
+    /// "Let DJ pick" waits for the set it moves to.
+    dj_jump_pending: bool,
+    /// The track being loaded is where "Let DJ pick" landed.
+    dj_jumped: bool,
+
     shutdown: bool,
     session: Session,
 
@@ -248,6 +253,7 @@ enum SpircCommand {
     Pause,
     Prev,
     Next,
+    DjJump,
     VolumeUp,
     VolumeDown,
     Shutdown,
@@ -499,6 +505,9 @@ impl Spirc {
 
             emit_set_queue_events,
 
+            dj_jump_pending: false,
+            dj_jumped: false,
+
             shutdown: false,
             session,
 
@@ -593,6 +602,16 @@ impl Spirc {
     /// Does nothing if we are not the active device.
     pub fn next(&self) -> Result<(), Error> {
         Ok(self.commands.send(SpircCommand::Next)?)
+    }
+
+    /// Moves Spotify's DJ on to a new set, as its "Let DJ pick" button does: to the
+    /// track that opens the next set, introduced by the DJ's line for a jump. Asks
+    /// Spotify for that set first when it hasn't arrived yet. Skips to the next track
+    /// in a context without sets.
+    ///
+    /// Does nothing if we are not the active device.
+    pub fn dj_jump(&self) -> Result<(), Error> {
+        Ok(self.commands.send(SpircCommand::DjJump)?)
     }
 
     /// Increases the volume by configured steps of [ConnectConfig].
@@ -954,7 +973,7 @@ impl SpircTask {
                 self.context_resolver.mark_next_unavailable();
                 self.context_resolver.remove_used_and_invalid();
                 error!("{why}");
-                return false;
+                return self.finish_pending_dj_jump();
             }
             Ok(ctx) => ctx,
         };
@@ -991,7 +1010,7 @@ impl SpircTask {
         }
 
         self.context_resolver.remove_used_and_invalid();
-        update_state
+        self.finish_pending_dj_jump() || update_state
     }
 
     /// Emit set queue event via PlayerEvent
@@ -1103,6 +1122,7 @@ impl SpircTask {
             SpircCommand::Pause => self.handle_pause(),
             SpircCommand::Prev => self.handle_prev()?,
             SpircCommand::Next => self.handle_next(None)?,
+            SpircCommand::DjJump => self.handle_dj_jump()?,
             SpircCommand::VolumeUp => self.handle_volume_up(),
             SpircCommand::VolumeDown => self.handle_volume_down(),
             SpircCommand::Shuffle(shuffle) => self.handle_shuffle(shuffle)?,
@@ -1888,6 +1908,7 @@ impl SpircTask {
         page: Option<ContextPage>,
         fallback_index: Option<usize>,
     ) -> Result<(), Error> {
+        self.dj_jump_pending = false;
         self.connect_state
             .reset_context(if let PlayContext::Uri(ref uri) = cmd.context {
                 ResetContext::WhenDifferent(uri)
@@ -2362,6 +2383,55 @@ impl SpircTask {
         }
     }
 
+    fn handle_dj_jump(&mut self) -> Result<(), Error> {
+        if let Some(target) = self.connect_state.next_dj_jump_target() {
+            self.dj_jump_pending = false;
+            return self.dj_jump_to(Some(target));
+        }
+
+        // The next set hasn't arrived: ask for it, unless it is on its way.
+        if let Some(next_page) = self.connect_state.take_next_page_url() {
+            self.context_resolver
+                .add(ResolveContext::append_context(next_page));
+        }
+        if self.context_resolver.has_next() {
+            debug!("waiting for DJ's next set to jump to it");
+            self.dj_jump_pending = true;
+            Ok(())
+        } else {
+            self.handle_next(None)
+        }
+    }
+
+    /// Skips to `target`, introduced by the DJ's line for a jump, or to the next
+    /// track when there is none.
+    fn dj_jump_to(&mut self, target: Option<String>) -> Result<(), Error> {
+        self.dj_jumped = target.is_some();
+        let result = self.handle_next(target);
+        self.dj_jumped = false;
+        result
+    }
+
+    /// Completes a "Let DJ pick" that waited for its set: once the set is in, or once
+    /// nothing is left to resolve and it never came. Returns whether it moved.
+    fn finish_pending_dj_jump(&mut self) -> bool {
+        if !self.dj_jump_pending {
+            return false;
+        }
+        let target = self.connect_state.next_dj_jump_target();
+        if target.is_none() && self.context_resolver.has_next() {
+            return false;
+        }
+        self.dj_jump_pending = false;
+        if target.is_none() {
+            warn!("DJ's next set didn't arrive, skipping to the next track instead");
+        }
+        if let Err(why) = self.dj_jump_to(target) {
+            error!("couldn't move DJ on: {why}");
+        }
+        true
+    }
+
     fn handle_prev(&mut self) -> Result<(), Error> {
         // Previous behaves differently based on the position
         // Under 3s it goes to the previous song (starts playing)
@@ -2489,6 +2559,7 @@ impl SpircTask {
     }
 
     fn load_track(&mut self, start_playing: bool, position_ms: u32) -> Result<(), Error> {
+        let jumped = std::mem::take(&mut self.dj_jumped);
         if self.connect_state.current_track(MessageField::is_none) {
             debug!("current track is none, stopping playback");
             self.handle_stop();
@@ -2497,8 +2568,12 @@ impl SpircTask {
 
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
-        self.player
-            .set_narration(id.clone(), self.connect_state.current_narration());
+        let narration = if jumped {
+            self.connect_state.current_jump_narration()
+        } else {
+            self.connect_state.current_narration()
+        };
+        self.player.set_narration(id.clone(), narration);
         self.player.load(id, start_playing, position_ms);
 
         self.connect_state

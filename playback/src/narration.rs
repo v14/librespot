@@ -41,8 +41,8 @@ pub(crate) async fn narrate(
     track: Box<dyn AudioDecoder + Send>,
 ) -> Box<dyn AudioDecoder + Send> {
     // Resuming mid-track skips the introduction; it belongs to the start.
-    // Otherwise the in-sequence intro, or the `jump` line when that is all there is.
-    // Telling a skip to this track apart would need spirc to say how it got here.
+    // Otherwise the in-sequence intro, or the `jump` line when that is all there is:
+    // spirc leaves the intro out when "Let DJ pick" brought the listener here.
     let intro_kind = match position_ms {
         0 if has_script(narration, "intro") => Some("intro"),
         0 => Some("jump"),
