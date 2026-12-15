@@ -77,6 +77,12 @@ impl Deref for AudioPacketPosition {
 pub trait AudioDecoder {
     fn seek(&mut self, position_ms: u32) -> Result<u32, DecoderError>;
     fn next_packet(&mut self) -> DecoderResult<Option<(AudioPacketPosition, AudioPacket)>>;
+
+    /// The kind of DJ line the last packet came from, such as `"intro"`, or
+    /// None while the track itself plays.
+    fn narrating(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 impl From<DecoderError> for librespot_core::error::Error {

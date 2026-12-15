@@ -69,6 +69,7 @@ pub(crate) async fn narrate(
         track_done: false,
         outro,
         end_ms: position_ms,
+        speaking: None,
     })
 }
 
@@ -82,7 +83,7 @@ async fn line(
     session: &Session,
     config: &PlayerConfig,
     narration: &Narration,
-    kind: &str,
+    kind: &'static str,
     track_factor: f64,
 ) -> Option<Line> {
     if !has_script(narration, kind) {
@@ -129,6 +130,7 @@ async fn line(
     info!("DJ {kind} line ready, {} bytes, gain {gain:.2}", mp3.len());
 
     Some(Line {
+        kind,
         decoder: Box::new(decoder),
         gain,
     })
@@ -146,6 +148,7 @@ fn line_factor(config: &PlayerConfig, loudness: f64, true_peak: f64) -> f64 {
 }
 
 struct Line {
+    kind: &'static str,
     decoder: Box<dyn AudioDecoder + Send>,
     gain: f64,
 }
@@ -177,6 +180,8 @@ struct Narrated {
     track_done: bool,
     outro: Option<Line>,
     end_ms: u32,
+    /// The kind of line the last packet came from.
+    speaking: Option<&'static str>,
 }
 
 impl AudioDecoder for Narrated {
@@ -185,6 +190,7 @@ impl AudioDecoder for Narrated {
     fn seek(&mut self, position_ms: u32) -> Result<u32, crate::decoder::DecoderError> {
         self.intro = None;
         self.track_done = false;
+        self.speaking = None;
         self.track.seek(position_ms)
     }
 
@@ -196,11 +202,15 @@ impl AudioDecoder for Narrated {
 
         if let Some(intro) = &mut self.intro {
             match intro.next() {
-                Some(packet) => return Ok(Some((at(self.end_ms), packet))),
+                Some(packet) => {
+                    self.speaking = Some(intro.kind);
+                    return Ok(Some((at(self.end_ms), packet)));
+                }
                 None => self.intro = None,
             }
         }
         if !self.track_done {
+            self.speaking = None;
             match self.track.next_packet()? {
                 Some((position, packet)) => {
                     self.end_ms = position.position_ms;
@@ -211,11 +221,19 @@ impl AudioDecoder for Narrated {
         }
         if let Some(outro) = &mut self.outro {
             match outro.next() {
-                Some(packet) => return Ok(Some((at(self.end_ms), packet))),
+                Some(packet) => {
+                    self.speaking = Some(outro.kind);
+                    return Ok(Some((at(self.end_ms), packet)));
+                }
                 None => self.outro = None,
             }
         }
+        self.speaking = None;
         Ok(None)
+    }
+
+    fn narrating(&self) -> Option<&'static str> {
+        self.speaking
     }
 }
 
@@ -263,12 +281,14 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            speaking: None,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20]);
     }
 
-    fn line(n: u32) -> Option<Line> {
+    fn line(kind: &'static str, n: u32) -> Option<Line> {
         Some(Line {
+            kind,
             decoder: Box::new(Fake { next: 0, n }),
             gain: 0.5,
         })
@@ -277,40 +297,47 @@ mod tests {
     #[test]
     fn the_dj_speaks_before_and_after_at_the_tracks_edges() {
         let mut narrated = Narrated {
-            intro: line(2),
+            intro: line("intro", 2),
             track: Box::new(Fake { next: 0, n: 3 }),
             track_done: false,
-            outro: line(2),
+            outro: line("outro", 2),
             end_ms: 0,
+            speaking: None,
         };
-        let packets: Vec<_> = std::iter::from_fn(|| narrated.next_packet().unwrap())
-            .map(|(position, packet)| (position.position_ms, packet.samples().unwrap()[0]))
-            .collect();
+        let mut packets = Vec::new();
+        while let Some((position, packet)) = narrated.next_packet().unwrap() {
+            let sample = packet.samples().unwrap()[0];
+            packets.push((position.position_ms, sample, narrated.narrating()));
+        }
         assert_eq!(
             packets,
             [
-                (0, 0.5),
-                (0, 0.5),
-                (0, 1.0),
-                (10, 1.0),
-                (20, 1.0),
-                (20, 0.5),
-                (20, 0.5)
+                (0, 0.5, Some("intro")),
+                (0, 0.5, Some("intro")),
+                (0, 1.0, None),
+                (10, 1.0, None),
+                (20, 1.0, None),
+                (20, 0.5, Some("outro")),
+                (20, 0.5, Some("outro"))
             ]
         );
+        assert_eq!(narrated.narrating(), None);
     }
 
     #[test]
     fn seeking_skips_the_intro_but_keeps_the_outro() {
         let mut narrated = Narrated {
-            intro: line(5),
+            intro: line("intro", 5),
             track: Box::new(Fake { next: 0, n: 5 }),
             track_done: false,
-            outro: line(1),
+            outro: line("outro", 1),
             end_ms: 0,
+            speaking: None,
         };
         narrated.next_packet().unwrap();
+        assert_eq!(narrated.narrating(), Some("intro"));
         narrated.seek(30).unwrap();
+        assert_eq!(narrated.narrating(), None);
         assert_eq!(drain(&mut narrated), [30, 40, 40]);
     }
 
@@ -322,6 +349,7 @@ mod tests {
             track_done: false,
             outro: None,
             end_ms: 0,
+            speaking: None,
         };
         assert_eq!(drain(&mut narrated), [0, 10, 20, 30, 40]);
         narrated.seek(20).unwrap();

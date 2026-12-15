@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [connect] Play Spotify's DJ: resolve the lexicon session its playlist names, continue through each page's `next_page_url` before autoplay takes over, and start a new set when DJ is started afresh. Advertise `supports_dj` in the device capabilities
 - [playback] Speak the DJ's narration before and after its tracks at Spotify's loudness target. Add `Player::set_narration`, which `Spirc` sends with each track's `narration.*` metadata
 - [connect] Add `Spirc::dj_jump`, which does what DJ's "Let DJ pick" button does: it moves to the track that opens DJ's next set (`dj.jump_target`), asking for that set first when it hasn't arrived, and the DJ introduces it with its `narration.jump` line instead of the usual intro
+- [playback] Add `PlayerEvent::Narrating`, sent when the DJ starts or stops speaking a line, with the title, voice and image Spotify gives that line, so a client can show the DJ instead of the track while it talks
 
 ### Changed
 

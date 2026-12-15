@@ -112,6 +112,8 @@ struct PlayerInternal {
     narrations: HashMap<SpotifyUri, Narration>,
     /// The lines the current track's decoder was built with.
     playing_narration: Option<Narration>,
+    /// The kind of line last reported as speaking.
+    narrating: Option<&'static str>,
 
     player_id: usize,
     play_request_id_generator: SeqGenerator<u64>,
@@ -237,6 +239,38 @@ pub struct QueueTrack {
     pub provider: String,
 }
 
+/// A DJ line as Spotify's apps present it while it plays, in place of the
+/// track it introduces or follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NarrationLine {
+    /// `intro`, `jump` or `outro`.
+    pub kind: String,
+    /// Spotify's title for the line, such as "Up next".
+    pub title: String,
+    /// The voice, such as "DJ X".
+    pub artist: String,
+    pub album_title: String,
+    pub image_url: Option<String>,
+}
+
+impl NarrationLine {
+    fn new(kind: &str, narration: Option<&Narration>) -> Self {
+        let field = |key: &str| {
+            narration
+                .and_then(|narration| narration.get(&format!("narration.{kind}.{key}")))
+                .filter(|value| !value.is_empty())
+                .cloned()
+        };
+        Self {
+            kind: kind.to_owned(),
+            title: field("title").unwrap_or_default(),
+            artist: field("artist").unwrap_or_default(),
+            album_title: field("album_title").unwrap_or_default(),
+            image_url: field("image"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     // Play request id changed
@@ -323,6 +357,13 @@ pub enum PlayerEvent {
     TrackChanged {
         audio_item: Box<AudioItem>,
     },
+    /// The DJ started speaking a line around the track, or went quiet
+    /// (`line` None) for the music. The position holds still meanwhile.
+    Narrating {
+        play_request_id: u64,
+        track_id: SpotifyUri,
+        line: Option<NarrationLine>,
+    },
     SessionConnected {
         connection_id: String,
         user_name: String,
@@ -391,6 +432,9 @@ impl PlayerEvent {
                 play_request_id, ..
             }
             | Seeked {
+                play_request_id, ..
+            }
+            | Narrating {
                 play_request_id, ..
             } => Some(*play_request_id),
             _ => None,
@@ -632,6 +676,7 @@ impl Player {
                 auto_normalise_as_album: false,
                 narrations: HashMap::new(),
                 playing_narration: None,
+                narrating: None,
 
                 player_id,
                 play_request_id_generator: SeqGenerator::new(0),
@@ -1818,6 +1863,7 @@ impl Future for PlayerInternal {
 
             if self.state.is_playing() {
                 self.ensure_sink_running();
+                let was_narrating = self.narrating;
 
                 if let PlayerState::Playing {
                     ref track_id,
@@ -1830,7 +1876,10 @@ impl Future for PlayerInternal {
                 } = self.state
                 {
                     let track_id = track_id.clone();
-                    match decoder.next_packet() {
+                    let next_packet = decoder.next_packet();
+                    let narrating = decoder.narrating();
+                    let narration_changed = (narrating != was_narrating).then(|| track_id.clone());
+                    match next_packet {
                         Ok(result) => {
                             if let Some((ref packet_position, ref packet)) = result {
                                 let new_stream_position_ms = packet_position.position_ms;
@@ -1931,6 +1980,9 @@ impl Future for PlayerInternal {
                                 }
                             }
 
+                            if let Some(track_id) = narration_changed {
+                                self.report_narrating(narrating, play_request_id, track_id);
+                            }
                             self.handle_packet(result, normalisation_factor);
                         }
                         Err(e) => {
@@ -2273,6 +2325,15 @@ impl PlayerInternal {
         start_playback: bool,
     ) {
         self.playing_narration = self.narrations.get(&track_id).cloned();
+        // A line cut short by the change of track is over. The new track's
+        // own line, if it starts with one, is reported with its first packet.
+        if self.narrating.take().is_some() {
+            self.send_event(PlayerEvent::Narrating {
+                play_request_id,
+                track_id: track_id.clone(),
+                line: None,
+            });
+        }
         let audio_item = Box::new(loaded_track.audio_item.clone());
 
         self.send_event(PlayerEvent::TrackChanged { audio_item });
@@ -2334,6 +2395,22 @@ impl PlayerInternal {
                 position_ms,
             });
         }
+    }
+
+    /// Tells listeners that the DJ started or stopped speaking a line.
+    fn report_narrating(
+        &mut self,
+        narrating: Option<&'static str>,
+        play_request_id: u64,
+        track_id: SpotifyUri,
+    ) {
+        self.narrating = narrating;
+        let line = narrating.map(|kind| NarrationLine::new(kind, self.playing_narration.as_ref()));
+        self.send_event(PlayerEvent::Narrating {
+            play_request_id,
+            track_id,
+            line,
+        });
     }
 
     /// Whether the current decoder speaks the lines `track_id` now has, so it can be reused.
@@ -3304,5 +3381,43 @@ mod abandoned_load_tests {
             std::future::pending::<u32>(),
         ));
         assert_eq!(output, None);
+    }
+}
+
+#[cfg(test)]
+mod narration_line_tests {
+    use super::{Narration, NarrationLine};
+
+    #[test]
+    fn a_line_is_presented_as_spotify_describes_it() {
+        let narration: Narration = [
+            ("narration.intro.title", "Up next"),
+            ("narration.intro.artist", "DJ X"),
+            ("narration.intro.album_title", "DJ"),
+            ("narration.intro.image", "https://example.com/dj.png"),
+            ("narration.outro.title", "That was"),
+            ("narration.outro.image", ""),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+
+        let intro = NarrationLine::new("intro", Some(&narration));
+        assert_eq!(
+            intro,
+            NarrationLine {
+                kind: "intro".into(),
+                title: "Up next".into(),
+                artist: "DJ X".into(),
+                album_title: "DJ".into(),
+                image_url: Some("https://example.com/dj.png".into()),
+            }
+        );
+        // An empty image is no image.
+        let outro = NarrationLine::new("outro", Some(&narration));
+        assert_eq!(outro.title, "That was");
+        assert_eq!(outro.image_url, None);
+        // A line the track has no metadata for still reports its kind.
+        assert_eq!(NarrationLine::new("jump", None).kind, "jump");
     }
 }
